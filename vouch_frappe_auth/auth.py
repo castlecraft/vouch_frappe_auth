@@ -1,62 +1,254 @@
 import base64
 import datetime
 import gzip
+import ipaddress
 import json
 import os
 import traceback
 
 import frappe
 import jwt
+import requests
+
+
+def _to_bool(val, default=False) -> bool:
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        return val
+    return str(val).strip().lower() in ("1", "true", "yes", "on")
 
 
 def get_vouch_config():
     conf = frappe.conf or {}
 
-    return {
-        "enabled": conf.get(
-            "vouch_jwt_enabled",
-            os.getenv("VOUCH_JWT_ENABLED", "0") in ("1", "true", "True"),
+    enabled = conf.get(
+        "vouch_jwt_enabled",
+        conf.get(
+            "forward_auth_enabled",
+            os.getenv(
+                "FORWARD_AUTH_ENABLED",
+                os.getenv("VOUCH_JWT_ENABLED", "0"),
+            ),
         ),
+    )
+
+    trusted_proxies_conf = conf.get(
+        "forward_auth_trusted_proxies",
+        os.getenv(
+            "FORWARD_AUTH_TRUSTED_PROXIES",
+            "127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16",
+        ),
+    )
+    if isinstance(trusted_proxies_conf, str):
+        trusted_proxies = [
+            item.strip() for item in trusted_proxies_conf.split(",") if item.strip()
+        ]
+    elif isinstance(trusted_proxies_conf, list):
+        trusted_proxies = trusted_proxies_conf
+    else:
+        trusted_proxies = []
+
+    user_headers_conf = conf.get(
+        "forward_auth_user_headers",
+        os.getenv(
+            "FORWARD_AUTH_USER_HEADERS",
+            "X-Forwarded-User,X-Forwarded-Email,X-Auth-Request-Email,X-Auth-Request-User",
+        ),
+    )
+    if isinstance(user_headers_conf, str):
+        user_headers = [h.strip() for h in user_headers_conf.split(",") if h.strip()]
+    elif isinstance(user_headers_conf, list):
+        user_headers = user_headers_conf
+    else:
+        user_headers = ["X-Forwarded-User", "X-Forwarded-Email"]
+
+    algorithms_val = conf.get(
+        "vouch_jwt_algorithms",
+        conf.get(
+            "forward_auth_jwt_algorithms",
+            os.getenv(
+                "VOUCH_JWT_ALGORITHMS",
+                os.getenv("FORWARD_AUTH_JWT_ALGORITHMS", '["HS256", "RS256"]'),
+            ),
+        ),
+    )
+    if isinstance(algorithms_val, str):
+        try:
+            algorithms_val = json.loads(algorithms_val)
+        except Exception:
+            algorithms_val = [algorithms_val]
+
+    default_roles_val = conf.get(
+        "vouch_default_roles",
+        conf.get(
+            "forward_auth_default_roles",
+            os.getenv(
+                "VOUCH_DEFAULT_ROLES",
+                os.getenv("FORWARD_AUTH_DEFAULT_ROLES", '["System User"]'),
+            ),
+        ),
+    )
+    if isinstance(default_roles_val, str):
+        try:
+            default_roles_val = json.loads(default_roles_val)
+        except Exception:
+            default_roles_val = [default_roles_val]
+
+    return {
+        "enabled": _to_bool(enabled, default=False),
+        # Mode: 'auto', 'header', 'jwt'
+        "mode": conf.get("forward_auth_mode", os.getenv("FORWARD_AUTH_MODE", "auto")),
+        # Forward Auth trusted headers
+        "user_headers": user_headers,
+        "trusted_proxies": trusted_proxies,
         # Header settings: e.g., "X-Vouch-Token" (no prefix) or "Authorization" ("Bearer")
         "header_name": conf.get(
             "vouch_header_name",
-            os.getenv("VOUCH_HEADER_NAME", "X-Vouch-Token"),
+            conf.get(
+                "forward_auth_header_name",
+                os.getenv(
+                    "FORWARD_AUTH_HEADER_NAME",
+                    os.getenv("VOUCH_HEADER_NAME", "X-Vouch-Token"),
+                ),
+            ),
         ),
         "header_prefix": conf.get(
             "vouch_header_prefix",
-            os.getenv("VOUCH_HEADER_PREFIX", ""),
+            conf.get(
+                "forward_auth_header_prefix",
+                os.getenv(
+                    "FORWARD_AUTH_HEADER_PREFIX", os.getenv("VOUCH_HEADER_PREFIX", "")
+                ),
+            ),
         ),
-        # Vouch Proxy symmetric secret (vouch.jwt.secret)
+        # Vouch Proxy symmetric secret (vouch.jwt.secret) or forward auth secret
         "jwt_secret": conf.get(
             "vouch_jwt_secret",
-            os.getenv("VOUCH_JWT_SECRET"),
+            conf.get(
+                "forward_auth_jwt_secret",
+                os.getenv("FORWARD_AUTH_JWT_SECRET", os.getenv("VOUCH_JWT_SECRET")),
+            ),
         ),
-        "algorithms": conf.get(
-            "vouch_jwt_algorithms",
-            json.loads(os.getenv("VOUCH_JWT_ALGORITHMS", '["HS256"]')),
+        # JWKS URL or Public Key for asymmetric tokens (e.g. Dex / OIDC / RS256)
+        "jwks_url": conf.get(
+            "forward_auth_jwks_url",
+            conf.get("vouch_jwks_url", os.getenv("FORWARD_AUTH_JWKS_URL")),
         ),
-        # Claim mapping: Vouch standard token payload uses "username", "email", or "CustomClaims"
+        "algorithms": algorithms_val,
+        # Claim mapping: standard token payload uses "username", "email", or "CustomClaims"
         "email_claim": conf.get(
             "vouch_email_claim",
-            os.getenv("VOUCH_EMAIL_CLAIM", "username"),
+            conf.get(
+                "forward_auth_email_claim",
+                os.getenv(
+                    "FORWARD_AUTH_EMAIL_CLAIM",
+                    os.getenv("VOUCH_EMAIL_CLAIM", "username"),
+                ),
+            ),
         ),
-        "create_user": conf.get(
-            "vouch_create_user",
-            os.getenv("VOUCH_CREATE_USER", "1") in ("1", "true", "True"),
+        "create_user": _to_bool(
+            conf.get(
+                "vouch_create_user",
+                conf.get(
+                    "forward_auth_create_user",
+                    os.getenv(
+                        "FORWARD_AUTH_CREATE_USER", os.getenv("VOUCH_CREATE_USER", "1")
+                    ),
+                ),
+            ),
+            default=True,
         ),
-        "default_roles": conf.get(
-            "vouch_default_roles",
-            json.loads(os.getenv("VOUCH_DEFAULT_ROLES", '["System User"]')),
+        "default_roles": default_roles_val,
+        "cache_disabled": _to_bool(
+            conf.get(
+                "vouch_cache_disabled",
+                conf.get(
+                    "forward_auth_cache_disabled",
+                    os.getenv(
+                        "FORWARD_AUTH_CACHE_DISABLED",
+                        os.getenv("VOUCH_CACHE_DISABLED", "0"),
+                    ),
+                ),
+            ),
+            default=False,
         ),
-        "cache_disabled": conf.get(
-            "vouch_cache_disabled",
-            os.getenv("VOUCH_CACHE_DISABLED", "0") in ("1", "true", "True"),
-        ),
-        "enable_logging": conf.get(
-            "vouch_enable_logging",
-            os.getenv("VOUCH_ENABLE_LOGGING", "1") in ("1", "true", "True"),
+        "enable_logging": _to_bool(
+            conf.get(
+                "vouch_enable_logging",
+                conf.get(
+                    "forward_auth_enable_logging",
+                    os.getenv(
+                        "FORWARD_AUTH_ENABLE_LOGGING",
+                        os.getenv("VOUCH_ENABLE_LOGGING", "1"),
+                    ),
+                ),
+            ),
+            default=True,
         ),
     }
+
+
+def is_trusted_remote_ip(client_ip: str | None, trusted_proxies: list) -> bool:
+    """Verifies that the request's immediate remote IP is an authorized reverse proxy."""
+    if not client_ip:
+        return False
+    if not trusted_proxies:
+        return True
+
+    try:
+        c_ip = ipaddress.ip_address(client_ip.strip())
+        for proxy_rule in trusted_proxies:
+            proxy_rule = proxy_rule.strip()
+            if "/" in proxy_rule:
+                if c_ip in ipaddress.ip_network(proxy_rule, strict=False):
+                    return True
+            else:
+                if c_ip == ipaddress.ip_address(proxy_rule):
+                    return True
+    except Exception:
+        return False
+    return False
+
+
+def get_remote_ip() -> str | None:
+    req = getattr(frappe, "request", None)
+    if not req:
+        return None
+    # Use remote_addr directly (immediate client/proxy IP)
+    remote_addr = getattr(req, "remote_addr", None)
+    if remote_addr:
+        return str(remote_addr)
+    environ = getattr(req, "environ", {}) or {}
+    return environ.get("REMOTE_ADDR")
+
+
+def extract_user_from_trusted_headers(config: dict) -> str | None:
+    """Extract authenticated username/email forwarded directly by trusted reverse proxy."""
+    # Check proxy trust if configured
+    remote_ip = get_remote_ip()
+    if remote_ip and not is_trusted_remote_ip(
+        remote_ip, config.get("trusted_proxies", [])
+    ):
+        return None
+
+    # Exclude the configured token header to prevent treating raw JWT as username
+    token_header = (config.get("header_name") or "").lower()
+
+    for header_name in config.get("user_headers", []):
+        if header_name.lower() == token_header:
+            continue
+        val = frappe.get_request_header(header_name)
+        if val and isinstance(val, str) and val.strip():
+            # If the value looks like a bearer token or raw JWT, do not treat it as a username
+            val_clean = val.strip()
+            if val_clean.lower().startswith("bearer ") or (
+                val_clean.count(".") == 2 and len(val_clean) > 50
+            ):
+                continue
+            return val_clean
+
+    return None
 
 
 def extract_token(config: dict) -> str | None:
@@ -130,12 +322,97 @@ def resolve_email_from_payload(payload: dict, claim_key: str) -> str | None:
     return payload.get("email") or payload.get("username") or payload.get("sub")
 
 
+def get_signing_key(token: str, config: dict):
+    """Retrieves signing key based on algorithm: symmetric secret for HS* or JWKS/public key for RS*."""
+    # Check if RS256/asymmetric with JWKS
+    jwks_url = config.get("jwks_url")
+    if jwks_url:
+        try:
+            unverified_header = jwt.get_unverified_header(token)
+            kid = unverified_header.get("kid")
+            jwks_cache_key = f"jwks_keys|{jwks_url}"
+            cached_jwks = None
+            if not config.get("cache_disabled"):
+                cached_jwks = frappe.cache().get_value(jwks_cache_key)
+
+            if cached_jwks:
+                keys = json.loads(cached_jwks)
+            else:
+                resp = requests.get(jwks_url, timeout=5)
+                keys = resp.json().get("keys", [])
+                if not config.get("cache_disabled"):
+                    frappe.cache().set_value(
+                        jwks_cache_key, json.dumps(keys), expires_in_sec=3600
+                    )
+
+            for jwk in keys:
+                if not kid or jwk.get("kid") == kid:
+                    return jwt.algorithms.RSAAlgorithm.from_jwk(json.dumps(jwk))
+        except Exception:
+            if config.get("enable_logging"):
+                frappe.log_error(
+                    title="JWKS Fetch Failed", message=traceback.format_exc()
+                )
+
+    # Fallback to symmetric jwt_secret
+    return config.get("jwt_secret")
+
+
+def login_user(email: str, config: dict, payload: dict | None = None):
+    """Logs in the user in Frappe session and creates user if missing."""
+    user_exists = frappe.db.exists("User", email)
+
+    if not user_exists and config["create_user"]:
+        create_vouch_user(email, payload or {}, config)
+        user_exists = True
+
+    if user_exists:
+        saved_form_dict = getattr(getattr(frappe, "local", None), "form_dict", None)
+        frappe.set_user(email)
+        if hasattr(frappe, "session"):
+            frappe.session.user = email
+        if hasattr(getattr(frappe, "local", None), "session") and frappe.local.session:
+            frappe.local.session.user = email
+        if (
+            hasattr(getattr(frappe, "local", None), "login_manager")
+            and frappe.local.login_manager
+        ):
+            frappe.local.login_manager.user = email
+        if saved_form_dict is not None and getattr(frappe, "local", None):
+            frappe.local.form_dict = saved_form_dict
+
+
 def validate_vouch_jwt():
     """
-    Frappe auth_hook to authenticate users via Vouch Proxy JWT.
+    Frappe auth_hook to authenticate users via Forward Auth / Vouch Proxy.
+    Supports:
+    1. Direct reverse proxy trusted headers (X-Forwarded-User, X-Auth-Request-Email, etc.)
+    2. Bearer token or VouchCookie JWT verification (HS256 or RS256/JWKS)
     """
     config = get_vouch_config()
-    if not config["enabled"] or not config["jwt_secret"]:
+    if not config["enabled"]:
+        return
+
+    mode = config.get("mode", "auto")
+
+    # 1. Trusted Header Forward Auth (if mode is 'auto' or 'header')
+    if mode in ("auto", "header"):
+        user = extract_user_from_trusted_headers(config)
+        if user:
+            try:
+                login_user(user, config)
+                return
+            except Exception:
+                if config["enable_logging"]:
+                    frappe.log_error(
+                        title="Forward Auth Header Login Failed",
+                        message=traceback.format_exc(),
+                    )
+        if mode == "header":
+            return
+
+    # 2. JWT / Cookie Authentication (if mode is 'auto' or 'jwt')
+    if not (config["jwt_secret"] or config["jwks_url"]):
         return
 
     token = extract_token(config)
@@ -146,7 +423,7 @@ def validate_vouch_jwt():
         now = datetime.datetime.now(datetime.timezone.utc)
         payload = None
 
-        # 1. Check Redis cache
+        # Check Redis cache
         if not config["cache_disabled"]:
             cached_data = frappe.cache().get_value(f"vouch_jwt|{token}")
             if cached_data:
@@ -159,56 +436,38 @@ def validate_vouch_jwt():
                 else:
                     frappe.cache().delete_key(f"vouch_jwt|{token}")
 
-        # 2. Decode & verify HMAC signature using shared Vouch secret
+        # Decode & verify signature
         if not payload:
+            key = get_signing_key(token, config)
+            if not key:
+                return
+
             payload = jwt.decode(
                 token,
-                key=config["jwt_secret"],
+                key=key,
                 algorithms=config["algorithms"],
                 options={"verify_aud": False},
             )
 
-        # 3. Resolve user identity from claims (direct, CustomClaims, or fallback)
+        # Resolve user identity from claims (direct, CustomClaims, or fallback)
         email = resolve_email_from_payload(payload, config["email_claim"])
         if not email:
             return
 
-        user_exists = frappe.db.exists("User", email)
+        login_user(email, config, payload)
 
-        if not user_exists and config["create_user"]:
-            create_vouch_user(email, payload, config)
-            user_exists = True
-
-        if user_exists:
-            saved_form_dict = getattr(getattr(frappe, "local", None), "form_dict", None)
-            frappe.set_user(email)
-            if hasattr(frappe, "session"):
-                frappe.session.user = email
-            if (
-                hasattr(getattr(frappe, "local", None), "session")
-                and frappe.local.session
-            ):
-                frappe.local.session.user = email
-            if (
-                hasattr(getattr(frappe, "local", None), "login_manager")
-                and frappe.local.login_manager
-            ):
-                frappe.local.login_manager.user = email
-            if saved_form_dict is not None and getattr(frappe, "local", None):
-                frappe.local.form_dict = saved_form_dict
-
-            # 4. Cache verified payload up to token exp
-            if not config["cache_disabled"] and payload.get("exp"):
-                exp_dt = datetime.datetime.fromtimestamp(
-                    int(payload["exp"]), tz=datetime.timezone.utc
+        # Cache verified payload up to token exp
+        if not config["cache_disabled"] and payload.get("exp"):
+            exp_dt = datetime.datetime.fromtimestamp(
+                int(payload["exp"]), tz=datetime.timezone.utc
+            )
+            ttl = int((exp_dt - now).total_seconds())
+            if ttl > 0:
+                frappe.cache().set_value(
+                    f"vouch_jwt|{token}",
+                    json.dumps(payload),
+                    expires_in_sec=ttl,
                 )
-                ttl = int((exp_dt - now).total_seconds())
-                if ttl > 0:
-                    frappe.cache().set_value(
-                        f"vouch_jwt|{token}",
-                        json.dumps(payload),
-                        expires_in_sec=ttl,
-                    )
 
     except Exception:
         if config["enable_logging"]:
@@ -224,6 +483,7 @@ def create_vouch_user(email: str, payload: dict, config: dict):
     user.email = email
 
     # Resolve first and last name from payload or CustomClaims
+    payload = payload or {}
     custom_claims = payload.get("CustomClaims") or payload.get("customClaims") or {}
     first_name = (
         payload.get("given_name")
@@ -244,5 +504,5 @@ def create_vouch_user(email: str, payload: dict, config: dict):
         if frappe.db.exists("Role", role):
             user.append("roles", {"role": role})
 
-    user.insert()
+    user.insert(ignore_permissions=True)
     frappe.db.commit()

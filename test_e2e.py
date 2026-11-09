@@ -144,12 +144,13 @@ def test_e2e_validate_vouch_jwt_via_cookie(frappe_site_context):
     cookie_val = _create_vouch_cookie(user_email, user_email)
 
     class MockRequest:
-        cookies = {"VouchCookie": cookie_val}
-        headers = {
-            "Cookie": f"VouchCookie={cookie_val}",
-            "cookie": f"VouchCookie={cookie_val}",
-        }
-        host = "development.localhost"
+        def __init__(self):
+            self.cookies = {"VouchCookie": cookie_val}
+            self.headers = {
+                "Cookie": f"VouchCookie={cookie_val}",
+                "cookie": f"VouchCookie={cookie_val}",
+            }
+            self.host = "development.localhost"
 
     frappe.request = MockRequest()
 
@@ -173,9 +174,10 @@ def test_e2e_validate_vouch_jwt_via_header(frappe_site_context):
     )
 
     class MockRequest:
-        cookies = {}
-        headers = {"X-Vouch-Token": raw_jwt, "x-vouch-token": raw_jwt}
-        host = "development.localhost"
+        def __init__(self):
+            self.cookies = {}
+            self.headers = {"X-Vouch-Token": raw_jwt, "x-vouch-token": raw_jwt}
+            self.host = "development.localhost"
 
     frappe.request = MockRequest()
 
@@ -194,9 +196,10 @@ def test_e2e_invalid_secret_rejected(frappe_site_context):
     )
 
     class MockRequest:
-        cookies = {"VouchCookie": cookie_val}
-        headers = {"Cookie": f"VouchCookie={cookie_val}"}
-        host = "development.localhost"
+        def __init__(self):
+            self.cookies = {"VouchCookie": cookie_val}
+            self.headers = {"Cookie": f"VouchCookie={cookie_val}"}
+            self.host = "development.localhost"
 
     frappe.request = MockRequest()
 

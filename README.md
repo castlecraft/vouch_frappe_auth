@@ -1,6 +1,14 @@
-### Vouch Frappe Auth
+### Vouch & Forward Auth for Frappe
 
-Frappe middleware for Vouch auth
+Frappe authentication hook for **Vouch Proxy** and generic **Forward Auth / Reverse Proxies** (e.g. `oauth2-proxy`, Traefik ForwardAuth, Nginx `auth_request`, Envoy).
+
+### Features
+
+- **Generic Forward Auth Header Support**: Authenticate requests using trusted reverse-proxy headers (`X-Forwarded-User`, `X-Forwarded-Email`, `X-Auth-Request-User`, `X-Auth-Request-Email`, or custom headers).
+- **IP / Proxy Allowlisting**: Restrict header-based authentication to trusted proxy CIDRs/IPs via `forward_auth_trusted_proxies`.
+- **JWKS & RS256 Verification**: Verify upstream OIDC / IdP tokens directly via JWKS endpoint (`forward_auth_jwks_url`).
+- **Full Backward Compatibility**: Retains complete compatibility with legacy Vouch Proxy (`VouchCookie`, HS256 secret verification).
+- **Automatic User Provisioning**: Auto-creates Frappe users if not found, assigning configurable default roles.
 
 ### Installation
 
@@ -12,75 +20,89 @@ bench get-app $URL_OF_THIS_REPO --branch develop
 bench install-app vouch_frappe_auth
 ```
 
+---
+
 ### How Authentication Works
 
-`vouch_frappe_auth` is a Frappe authentication hook designed specifically for **Vouch Proxy** using Vouch's internal HS256 JWT signature (`vouch.jwt.secret`).
+`vouch_frappe_auth` supports two authentication modes:
 
-#### Cookie & Token Extraction
+1. **Forward Auth Header / Proxy Mode (Recommended for modern stacks like `oauth2-proxy`)**:
+   - The reverse proxy (Nginx, Traefik, Envoy) validates the user session using forward-auth (e.g., `oauth2-proxy` + OIDC / Dex).
+   - Once validated, the proxy injects identity headers (`X-Forwarded-User`, `X-Forwarded-Email`, etc.) into the upstream request to Frappe.
+   - When `forward_auth_mode` is set to `"headers"` (or `"auto"`), Frappe verifies the client IP against `forward_auth_trusted_proxies` and establishes the user session.
+   - If `forward_auth_jwks_url` is configured, bearer tokens are cryptographically verified using the IdP's public keys.
 
-On incoming HTTP requests, the middleware extracts the JWT in the following order:
+2. **Vouch Proxy JWT Mode (Legacy)**:
+   - Extracts the JWT from `VouchCookie` (with base64 + gzip decompression) or a configured header.
+   - Validates the symmetric HMAC (`HS256`) signature using `vouch_jwt_secret`.
 
-1. **Request Header**: Value from configured header (e.g., `X-Vouch-Token` or `Authorization: Bearer <token>`).
-2. **`VouchCookie`**: If no header is present, extracts the `VouchCookie` sent by the browser. Vouch compresses its JWT using `gzip` and encodes it in URL-safe base64. The middleware automatically decodes and decompresses the `VouchCookie` to retrieve the original Vouch JWT.
-
-#### Session Lifetime & Upstream IdP
-
-- **Internal Vouch Token Only**: Authentication validates the symmetric HMAC (`HS256`) signature signed by Vouch Proxy using `vouch_jwt_secret` (`vouch.jwt.secret` in Vouch config).
-- **Session Duration in Vouch**: The middleware does not poll or sync short-lived (e.g. 1-hour) upstream IdP token expirations directly once the Vouch session is established. The active session length in Frappe is bounded by the Vouch cookie/JWT expiration (`vouch.cookie.maxAge` in Vouch config).
-- **Longer Browser Sessions**: To keep users logged in for longer periods in Frappe, configure the browser session duration in Vouch Proxy (`vouch.cookie.maxAge` / session timeout).
+---
 
 ### Configuration
 
-Set these keys in your `site_config.json` or `common_site_config.json`:
+Add the relevant keys to your site's `site_config.json` or `common_site_config.json`:
 
-#### Option A: `VouchCookie` / Dedicated Header (Default)
+#### Mode 1: Generic Forward Auth (`oauth2-proxy`, Traefik, Nginx)
 
 ```json
 {
   "vouch_jwt_enabled": 1,
+  "forward_auth_mode": "auto",
+  "forward_auth_user_header": "X-Forwarded-User",
+  "forward_auth_email_header": "X-Forwarded-Email",
+  "forward_auth_trusted_proxies": ["127.0.0.1", "172.16.0.0/12", "10.0.0.0/8"],
+  "vouch_create_user": 1,
+  "vouch_default_roles": ["System User"]
+}
+```
+
+If validating OIDC Bearer tokens via JWKS:
+
+```json
+{
+  "vouch_jwt_enabled": 1,
+  "forward_auth_jwks_url": "http://dex:5556/dex/keys",
+  "vouch_jwt_algorithms": ["RS256"]
+}
+```
+
+#### Mode 2: Legacy Vouch Proxy (`VouchCookie` / HS256)
+
+```json
+{
+  "vouch_jwt_enabled": 1,
+  "forward_auth_mode": "jwt",
   "vouch_header_name": "X-Vouch-Token",
-  "vouch_header_prefix": "",
   "vouch_jwt_secret": "your_vouch_jwt_secret_32_bytes_min!!",
   "vouch_jwt_algorithms": ["HS256"],
   "vouch_email_claim": "username",
   "vouch_create_user": 1,
-  "vouch_default_roles": ["System User"],
-  "vouch_cache_disabled": 0,
-  "vouch_enable_logging": 1
+  "vouch_default_roles": ["System User"]
 }
 ```
 
-#### Option B: Authorization Header (`Authorization: Bearer <jwt>`)
+---
 
-```json
-{
-  "vouch_jwt_enabled": 1,
-  "vouch_header_name": "Authorization",
-  "vouch_header_prefix": "Bearer",
-  "vouch_jwt_secret": "your_vouch_jwt_secret_32_bytes_min!!",
-  "vouch_jwt_algorithms": ["HS256"],
-  "vouch_email_claim": "email",
-  "vouch_create_user": 1,
-  "vouch_default_roles": ["System User"],
-  "vouch_cache_disabled": 0,
-  "vouch_enable_logging": 1
-}
-```
+#### Configuration Reference
 
-#### Configuration Options
+| Option                         | Default               | Description                                                    |
+| ------------------------------ | --------------------- | -------------------------------------------------------------- |
+| `vouch_jwt_enabled`            | `0`                   | Enable authentication hook (`1` / `true`)                      |
+| `forward_auth_mode`            | `"auto"`              | Mode: `"auto"`, `"headers"`, or `"jwt"`                        |
+| `forward_auth_trusted_proxies` | `["127.0.0.1", ...]`  | Allowed proxy IP addresses / CIDR ranges for header-based auth |
+| `forward_auth_user_header`     | `"X-Forwarded-User"`  | Header containing username / user ID                           |
+| `forward_auth_email_header`    | `"X-Forwarded-Email"` | Header containing user email                                   |
+| `forward_auth_jwks_url`        | `null`                | URL of OIDC JWKS endpoint for RS256 token verification         |
+| `vouch_jwt_secret`             | `null`                | Symmetric secret for Vouch Proxy HS256 validation              |
+| `vouch_jwt_algorithms`         | `["HS256", "RS256"]`  | Allowed JWT signing algorithms                                 |
+| `vouch_header_name`            | `"X-Vouch-Token"`     | Custom HTTP header to inspect for token                        |
+| `vouch_email_claim`            | `"username"`          | JWT claim mapped to Frappe User (`"username"`, `"email"`)      |
+| `vouch_create_user`            | `1`                   | Automatically create User document if not existing             |
+| `vouch_default_roles`          | `["System User"]`     | Roles assigned to newly auto-created users                     |
+| `vouch_cache_disabled`         | `0`                   | Set to `1` to disable Redis token verification caching         |
+| `vouch_enable_logging`         | `1`                   | Log authentication failures to Frappe Error Log                |
 
-| Option                 | Default           | Description                                                                 |
-| ---------------------- | ----------------- | --------------------------------------------------------------------------- |
-| `vouch_jwt_enabled`    | `0`               | Enable Vouch JWT authentication hook (`1` / `true`)                         |
-| `vouch_jwt_secret`     | `null`            | Symmetric secret configured in Vouch Proxy (`vouch.jwt.secret`)             |
-| `vouch_jwt_algorithms` | `["HS256"]`       | Allowed JWT signing algorithms                                              |
-| `vouch_header_name`    | `"X-Vouch-Token"` | HTTP header to inspect for JWT                                              |
-| `vouch_header_prefix`  | `""`              | Optional prefix in header (e.g. `"Bearer"`)                                 |
-| `vouch_email_claim`    | `"username"`      | Claim name mapped to Frappe User (`"username"`, `"email"`, or custom claim) |
-| `vouch_create_user`    | `1`               | Automatically create User document if not existing                          |
-| `vouch_default_roles`  | `["System User"]` | Roles assigned to newly created users                                       |
-| `vouch_cache_disabled` | `0`               | Set to `1` to disable Redis token verification caching                      |
-| `vouch_enable_logging` | `1`               | Log authentication failures to Frappe Error Log                             |
+---
 
 ### Contributing
 

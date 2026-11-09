@@ -14,8 +14,10 @@ frappe_mock.local.form_dict = {}
 
 sys.modules["frappe"] = frappe_mock
 
-from vouch_frappe_auth.auth import extract_token  # noqa: E402
-from vouch_frappe_auth.auth import validate_vouch_jwt  # noqa: E402
+# isort: off
+from vouch_frappe_auth.auth import extract_token, validate_vouch_jwt  # noqa: E402
+
+# isort: on
 
 
 def _to_bool(val, default=False) -> bool:
@@ -326,3 +328,58 @@ def test_preserves_form_dict_after_set_user():
     validate_vouch_jwt()
 
     assert frappe_mock.local.form_dict == {"cmd": "ping", "data": "123"}
+
+
+def test_forward_auth_header_mode():
+    set_frappe_config(
+        {
+            "vouch_jwt_enabled": True,
+            "forward_auth_mode": "header",
+            "forward_auth_user_headers": ["X-Forwarded-User", "X-Auth-Request-Email"],
+            "vouch_cache_disabled": True,
+        }
+    )
+    frappe_mock.get_request_header.side_effect = lambda h: (
+        "forward_user@example.org" if h == "X-Forwarded-User" else None
+    )
+    frappe_mock.db.exists.return_value = True
+
+    validate_vouch_jwt()
+    frappe_mock.set_user.assert_called_once_with("forward_user@example.org")
+
+
+def test_forward_auth_trusted_proxies_rejects_untrusted_ip():
+    set_frappe_config(
+        {
+            "vouch_jwt_enabled": True,
+            "forward_auth_mode": "header",
+            "forward_auth_user_headers": ["X-Forwarded-User"],
+            "forward_auth_trusted_proxies": ["10.0.0.1"],
+        }
+    )
+    mock_req = MagicMock()
+    mock_req.remote_addr = "192.168.1.50"
+    frappe_mock.request = mock_req
+    frappe_mock.get_request_header.return_value = "spoofed_user@example.org"
+
+    validate_vouch_jwt()
+    frappe_mock.set_user.assert_not_called()
+
+
+def test_forward_auth_trusted_proxies_allows_trusted_ip():
+    set_frappe_config(
+        {
+            "vouch_jwt_enabled": True,
+            "forward_auth_mode": "header",
+            "forward_auth_user_headers": ["X-Forwarded-User"],
+            "forward_auth_trusted_proxies": ["10.0.0.0/24"],
+        }
+    )
+    mock_req = MagicMock()
+    mock_req.remote_addr = "10.0.0.5"
+    frappe_mock.request = mock_req
+    frappe_mock.get_request_header.return_value = "trusted_user@example.org"
+    frappe_mock.db.exists.return_value = True
+
+    validate_vouch_jwt()
+    frappe_mock.set_user.assert_called_once_with("trusted_user@example.org")
