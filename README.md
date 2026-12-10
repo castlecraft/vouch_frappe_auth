@@ -101,6 +101,7 @@ If validating OIDC Bearer tokens via JWKS:
 | `vouch_default_roles`          | `["System User"]`     | Roles assigned to newly auto-created users                     |
 | `vouch_cache_disabled`         | `0`                   | Set to `1` to disable Redis token verification caching         |
 | `vouch_enable_logging`         | `1`                   | Log authentication failures to Frappe Error Log                |
+| `vouch_role_map`               | `{}`                  | Group -> Frappe role(s), e.g. `{"students": ["Student"]}`. Missing roles are added on login; groups come from the token's `groups` claim or the `X-Forwarded-Groups` header |
 
 ---
 

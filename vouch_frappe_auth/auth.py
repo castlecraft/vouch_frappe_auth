@@ -95,8 +95,19 @@ def get_vouch_config():
         except Exception:
             default_roles_val = [default_roles_val]
 
+    role_map_val = conf.get("vouch_role_map", {})
+    if isinstance(role_map_val, str):
+        try:
+            role_map_val = json.loads(role_map_val)
+        except Exception:
+            role_map_val = {}
+    if not isinstance(role_map_val, dict):
+        role_map_val = {}
+
     return {
         "enabled": _to_bool(enabled, default=False),
+        # Group -> Frappe role(s), e.g. {"students": ["Student"]}
+        "role_map": role_map_val,
         # Mode: 'auto', 'header', 'jwt'
         "mode": conf.get("forward_auth_mode", os.getenv("FORWARD_AUTH_MODE", "auto")),
         # Forward Auth trusted headers
@@ -322,6 +333,60 @@ def resolve_email_from_payload(payload: dict, claim_key: str) -> str | None:
     return payload.get("email") or payload.get("username") or payload.get("sub")
 
 
+def parse_groups(value) -> list[str]:
+    """Turns a list, a JSON list string or a comma-separated string into a list."""
+    if not value:
+        return []
+    if isinstance(value, str):
+        text = value.strip()
+        try:
+            value = json.loads(text) if text.startswith("[") else text.split(",")
+        except Exception:
+            value = text.strip("[]").split(",")
+    if not isinstance(value, (list, tuple)):
+        value = [value]
+    return [str(g).strip().strip('"').strip() for g in value if str(g).strip()]
+
+
+def get_groups_from_payload(payload: dict) -> list[str]:
+    """Reads "groups" from the token, or from Vouch's CustomClaims."""
+    if not payload:
+        return []
+    if "groups" in payload:
+        return parse_groups(payload["groups"])
+    for custom_key in ("CustomClaims", "customClaims", "custom_claims"):
+        custom = payload.get(custom_key)
+        if isinstance(custom, dict) and "groups" in custom:
+            return parse_groups(custom["groups"])
+    return []
+
+
+def add_mapped_roles(email: str, groups: list[str], role_map: dict):
+    """Adds the roles vouch_role_map gives the user's groups, if they are missing."""
+    if email in ("Administrator", "Guest"):
+        return
+
+    wanted = set()
+    for group in groups:
+        roles = role_map.get(group) or []
+        wanted.update([roles] if isinstance(roles, str) else roles)
+
+    # frappe.get_roles is cached, so a user who already has the roles costs no query
+    missing = [
+        role
+        for role in sorted(wanted - set(frappe.get_roles(email)))
+        if frappe.db.exists("Role", role)
+    ]
+    if not missing:
+        return
+
+    user = frappe.get_doc("User", email)
+    user.flags.ignore_permissions = True
+    user.append_roles(*missing)
+    user.save(ignore_permissions=True)
+    frappe.db.commit()
+
+
 def get_signing_key(token: str, config: dict):
     """Retrieves signing key based on algorithm: symmetric secret for HS* or JWKS/public key for RS*."""
     # Check if RS256/asymmetric with JWKS
@@ -358,13 +423,34 @@ def get_signing_key(token: str, config: dict):
     return config.get("jwt_secret")
 
 
-def login_user(email: str, config: dict, payload: dict | None = None):
+def login_user(
+    email: str,
+    config: dict,
+    payload: dict | None = None,
+    groups: list[str] | None = None,
+):
     """Logs in the user in Frappe session and creates user if missing."""
     user_exists = frappe.db.exists("User", email)
 
     if not user_exists and config["create_user"]:
         create_vouch_user(email, payload or {}, config)
         user_exists = True
+
+    if user_exists and groups and config.get("role_map"):
+        try:
+            add_mapped_roles(email, groups, config["role_map"])
+        except Exception as e:
+            frappe.db.rollback()
+            # The shell sends several requests at the first login; when two add
+            # the roles at once, the loser is harmless and not worth logging.
+            concurrent = type(e).__name__ in (
+                "QueryDeadlockError",
+                "TimestampMismatchError",
+            )
+            if config["enable_logging"] and not concurrent:
+                frappe.log_error(
+                    title="Vouch Role Map Failed", message=traceback.format_exc()
+                )
 
     if user_exists:
         saved_form_dict = getattr(getattr(frappe, "local", None), "form_dict", None)
@@ -400,7 +486,13 @@ def validate_vouch_jwt():
         user = extract_user_from_trusted_headers(config)
         if user:
             try:
-                login_user(user, config)
+                login_user(
+                    user,
+                    config,
+                    groups=parse_groups(
+                        frappe.get_request_header("X-Forwarded-Groups")
+                    ),
+                )
                 return
             except Exception:
                 if config["enable_logging"]:
@@ -454,7 +546,7 @@ def validate_vouch_jwt():
         if not email:
             return
 
-        login_user(email, config, payload)
+        login_user(email, config, payload, groups=get_groups_from_payload(payload))
 
         # Cache verified payload up to token exp
         if not config["cache_disabled"] and payload.get("exp"):

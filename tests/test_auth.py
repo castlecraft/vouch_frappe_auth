@@ -383,3 +383,53 @@ def test_forward_auth_trusted_proxies_allows_trusted_ip():
 
     validate_vouch_jwt()
     frappe_mock.set_user.assert_called_once_with("trusted_user@example.org")
+
+
+# --- vouch_role_map ---
+from vouch_frappe_auth.auth import add_mapped_roles, get_groups_from_payload, parse_groups  # noqa: E402
+
+
+@pytest.mark.parametrize(
+    "value, expected",
+    [
+        (None, []),
+        ("", []),
+        ('["faculty", "staff"]', ["faculty", "staff"]),
+        ("faculty, staff", ["faculty", "staff"]),
+        (["faculty"], ["faculty"]),
+    ],
+)
+def test_parse_groups(value, expected):
+    assert parse_groups(value) == expected
+
+
+def test_get_groups_from_vouch_custom_claims():
+    assert get_groups_from_payload({"CustomClaims": {"groups": ["students"]}}) == ["students"]
+    assert get_groups_from_payload({"groups": ["faculty"]}) == ["faculty"]
+    assert get_groups_from_payload({}) == []
+
+
+def test_add_mapped_roles_adds_missing_role():
+    user = MagicMock()
+    frappe_mock.get_doc.return_value = user
+    frappe_mock.get_roles.return_value = ["All", "Guest"]
+    frappe_mock.db.exists.return_value = True
+
+    add_mapped_roles("s@x.org", ["students", "other"], {"students": ["Student"]})
+
+    user.append_roles.assert_called_once_with("Student")
+    user.save.assert_called_once()
+
+
+def test_add_mapped_roles_skips_when_present_or_role_missing():
+    user = MagicMock()
+    frappe_mock.get_doc.return_value = user
+
+    frappe_mock.get_roles.return_value = ["Student"]
+    add_mapped_roles("s@x.org", ["students"], {"students": ["Student"]})
+
+    frappe_mock.get_roles.return_value = []
+    frappe_mock.db.exists.return_value = False
+    add_mapped_roles("s@x.org", ["students"], {"students": ["No Such Role"]})
+
+    user.save.assert_not_called()
