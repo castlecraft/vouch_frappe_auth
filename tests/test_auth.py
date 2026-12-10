@@ -15,7 +15,13 @@ frappe_mock.local.form_dict = {}
 sys.modules["frappe"] = frappe_mock
 
 # isort: off
-from vouch_frappe_auth.auth import extract_token, validate_vouch_jwt  # noqa: E402
+from vouch_frappe_auth.auth import (  # noqa: E402
+    extract_token,
+    get_groups_from_payload,
+    parse_groups,
+    sync_mapped_roles,
+    validate_vouch_jwt,
+)
 
 # isort: on
 
@@ -385,14 +391,11 @@ def test_forward_auth_trusted_proxies_allows_trusted_ip():
     frappe_mock.set_user.assert_called_once_with("trusted_user@example.org")
 
 
-# --- vouch_role_map ---
-from vouch_frappe_auth.auth import add_mapped_roles, get_groups_from_payload, parse_groups  # noqa: E402
-
-
+# --- vouch_role_map / sync_vouch_roles ---
 @pytest.mark.parametrize(
     "value, expected",
     [
-        (None, []),
+        (None, None),
         ("", []),
         ('["faculty", "staff"]', ["faculty", "staff"]),
         ("faculty, staff", ["faculty", "staff"]),
@@ -404,32 +407,73 @@ def test_parse_groups(value, expected):
 
 
 def test_get_groups_from_vouch_custom_claims():
-    assert get_groups_from_payload({"CustomClaims": {"groups": ["students"]}}) == ["students"]
+    assert get_groups_from_payload({"CustomClaims": {"groups": ["students"]}}) == [
+        "students"
+    ]
     assert get_groups_from_payload({"groups": ["faculty"]}) == ["faculty"]
-    assert get_groups_from_payload({}) == []
+    assert get_groups_from_payload({"email": "a@x.org"}) is None
 
 
-def test_add_mapped_roles_adds_missing_role():
+def _user_with_roles(*roles):
+    rows = [MagicMock(role=r) for r in roles]
     user = MagicMock()
+    user.get.side_effect = lambda key: rows if key == "roles" else None
+    user.append_roles.side_effect = lambda *new: rows.extend(
+        MagicMock(role=r) for r in new
+    )
+    user.set.side_effect = lambda key, value: rows.__setitem__(slice(None), value)
     frappe_mock.get_doc.return_value = user
-    frappe_mock.get_roles.return_value = ["All", "Guest"]
+    frappe_mock.get_roles.return_value = list(roles)
+    return user, rows
+
+
+ROLE_MAP = {"faculty": ["Instructor"], "students": ["Student"]}
+
+
+def test_sync_mapped_roles_adds_and_removes():
+    user, rows = _user_with_roles("Instructor", "System Manager")
     frappe_mock.db.exists.return_value = True
 
-    add_mapped_roles("s@x.org", ["students", "other"], {"students": ["Student"]})
+    sync_mapped_roles("s@x.org", ["students"], ROLE_MAP)
 
-    user.append_roles.assert_called_once_with("Student")
+    # Student added, Instructor (mapped, group gone) removed, System Manager kept
+    assert {r.role for r in rows} == {"Student", "System Manager"}
     user.save.assert_called_once()
 
 
-def test_add_mapped_roles_skips_when_present_or_role_missing():
-    user = MagicMock()
-    frappe_mock.get_doc.return_value = user
-
-    frappe_mock.get_roles.return_value = ["Student"]
-    add_mapped_roles("s@x.org", ["students"], {"students": ["Student"]})
-
-    frappe_mock.get_roles.return_value = []
-    frappe_mock.db.exists.return_value = False
-    add_mapped_roles("s@x.org", ["students"], {"students": ["No Such Role"]})
-
+def test_sync_mapped_roles_no_change_no_save():
+    user, _ = _user_with_roles("Student")
+    sync_mapped_roles("s@x.org", ["students"], ROLE_MAP)
     user.save.assert_not_called()
+
+
+def test_sync_mapped_roles_skips_role_that_does_not_exist():
+    user, _ = _user_with_roles()
+    frappe_mock.db.exists.return_value = False
+    sync_mapped_roles("s@x.org", ["students"], ROLE_MAP)
+    user.save.assert_not_called()
+
+
+def _header_login(sync_roles):
+    frappe_mock.conf.update(
+        {
+            "vouch_jwt_enabled": 1,
+            "forward_auth_mode": "header",
+            "vouch_role_map": ROLE_MAP,
+            "sync_vouch_roles": sync_roles,
+        }
+    )
+    headers = {"X-Forwarded-User": "s@x.org", "X-Forwarded-Groups": '["students"]'}
+    frappe_mock.get_request_header.side_effect = lambda name: headers.get(name)
+    frappe_mock.db.exists.return_value = True
+    return _user_with_roles()
+
+
+def test_login_syncs_roles_only_when_flag_on():
+    user, rows = _header_login(sync_roles=0)
+    validate_vouch_jwt()
+    user.save.assert_not_called()
+
+    user, rows = _header_login(sync_roles=1)
+    validate_vouch_jwt()
+    assert {r.role for r in rows} == {"Student"}

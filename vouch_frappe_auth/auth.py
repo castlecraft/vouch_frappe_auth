@@ -108,6 +108,11 @@ def get_vouch_config():
         "enabled": _to_bool(enabled, default=False),
         # Group -> Frappe role(s), e.g. {"students": ["Student"]}
         "role_map": role_map_val,
+        # Sync the user's roles from their Vouch groups on login (off by default)
+        "sync_roles": _to_bool(
+            conf.get("sync_vouch_roles", os.getenv("SYNC_VOUCH_ROLES", "0")),
+            default=False,
+        ),
         # Mode: 'auto', 'header', 'jwt'
         "mode": conf.get("forward_auth_mode", os.getenv("FORWARD_AUTH_MODE", "auto")),
         # Forward Auth trusted headers
@@ -333,8 +338,13 @@ def resolve_email_from_payload(payload: dict, claim_key: str) -> str | None:
     return payload.get("email") or payload.get("username") or payload.get("sub")
 
 
-def parse_groups(value) -> list[str]:
-    """Turns a list, a JSON list string or a comma-separated string into a list."""
+def parse_groups(value) -> list[str] | None:
+    """Turns a list, a JSON list string or a comma-separated string into a list.
+
+    Returns None when no groups were sent at all, so roles are left alone.
+    """
+    if value is None:
+        return None
     if not value:
         return []
     if isinstance(value, str):
@@ -348,41 +358,48 @@ def parse_groups(value) -> list[str]:
     return [str(g).strip().strip('"').strip() for g in value if str(g).strip()]
 
 
-def get_groups_from_payload(payload: dict) -> list[str]:
+def get_groups_from_payload(payload: dict) -> list[str] | None:
     """Reads "groups" from the token, or from Vouch's CustomClaims."""
     if not payload:
-        return []
+        return None
     if "groups" in payload:
         return parse_groups(payload["groups"])
     for custom_key in ("CustomClaims", "customClaims", "custom_claims"):
         custom = payload.get(custom_key)
         if isinstance(custom, dict) and "groups" in custom:
             return parse_groups(custom["groups"])
-    return []
+    return None
 
 
-def add_mapped_roles(email: str, groups: list[str], role_map: dict):
-    """Adds the roles vouch_role_map gives the user's groups, if they are missing."""
+def sync_mapped_roles(email: str, groups: list[str], role_map: dict):
+    """Makes the user's mapped roles match their Vouch groups.
+
+    Adds the roles their groups give and removes roles named in vouch_role_map
+    that their groups no longer give. Roles not named in the map (given by hand
+    or by other apps) are never touched.
+    """
     if email in ("Administrator", "Guest"):
         return
 
-    wanted = set()
-    for group in groups:
+    def roles_of(group):
         roles = role_map.get(group) or []
-        wanted.update([roles] if isinstance(roles, str) else roles)
+        return [roles] if isinstance(roles, str) else list(roles)
 
-    # frappe.get_roles is cached, so a user who already has the roles costs no query
-    missing = [
-        role
-        for role in sorted(wanted - set(frappe.get_roles(email)))
-        if frappe.db.exists("Role", role)
-    ]
-    if not missing:
+    wanted = {role for group in groups for role in roles_of(group)}
+    managed = {role for group in role_map for role in roles_of(group)}
+
+    # frappe.get_roles is cached, so a user whose roles already match costs no query
+    current = set(frappe.get_roles(email))
+    to_add = [r for r in sorted(wanted - current) if frappe.db.exists("Role", r)]
+    to_remove = (managed - wanted) & current
+    if not to_add and not to_remove:
         return
 
     user = frappe.get_doc("User", email)
     user.flags.ignore_permissions = True
-    user.append_roles(*missing)
+    if to_remove:
+        user.set("roles", [d for d in user.get("roles") if d.role not in to_remove])
+    user.append_roles(*to_add)
     user.save(ignore_permissions=True)
     frappe.db.commit()
 
@@ -436,9 +453,14 @@ def login_user(
         create_vouch_user(email, payload or {}, config)
         user_exists = True
 
-    if user_exists and groups and config.get("role_map"):
+    if (
+        user_exists
+        and groups is not None
+        and config.get("sync_roles")
+        and config.get("role_map")
+    ):
         try:
-            add_mapped_roles(email, groups, config["role_map"])
+            sync_mapped_roles(email, groups, config["role_map"])
         except Exception as e:
             frappe.db.rollback()
             # The shell sends several requests at the first login; when two add
