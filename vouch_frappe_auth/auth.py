@@ -108,6 +108,10 @@ def get_vouch_config():
         "enabled": _to_bool(enabled, default=False),
         # Group -> Frappe role(s), e.g. {"students": ["Student"]}
         "role_map": role_map_val,
+        # Where the values vouch_role_map is keyed by come from: a token claim
+        # (looked up without case, also in Vouch's CustomClaims) and a header
+        "role_claim": conf.get("vouch_role_claim", "groups"),
+        "role_header": conf.get("vouch_role_header", "X-Forwarded-Groups"),
         # Sync the user's roles from their Vouch groups on login (off by default)
         "sync_roles": _to_bool(
             conf.get("sync_vouch_roles", os.getenv("SYNC_VOUCH_ROLES", "0")),
@@ -358,17 +362,29 @@ def parse_groups(value) -> list[str] | None:
     return [str(g).strip().strip('"').strip() for g in value if str(g).strip()]
 
 
-def get_groups_from_payload(payload: dict) -> list[str] | None:
-    """Reads "groups" from the token, or from Vouch's CustomClaims."""
+def get_groups_from_payload(payload: dict, claim: str = "groups") -> list[str] | None:
+    """Reads the role claim (e.g. "groups" or "employeeType") from the token.
+
+    The claim name is matched without case, at the top level or in Vouch's
+    CustomClaims, because Vouch and IdPs differ in how they case claim names.
+    """
     if not payload:
         return None
-    if "groups" in payload:
-        return parse_groups(payload["groups"])
-    for custom_key in ("CustomClaims", "customClaims", "custom_claims"):
-        custom = payload.get(custom_key)
-        if isinstance(custom, dict) and "groups" in custom:
-            return parse_groups(custom["groups"])
+    wanted = str(claim).lower()
+    sources = [payload] + [
+        payload.get(key)
+        for key in ("CustomClaims", "customClaims", "custom_claims")
+        if isinstance(payload.get(key), dict)
+    ]
+    for source in sources:
+        for key, value in source.items():
+            if str(key).lower() == wanted:
+                return parse_groups(value)
     return None
+
+
+def get_groups_from_header(config: dict) -> list[str] | None:
+    return parse_groups(frappe.get_request_header(config["role_header"]))
 
 
 def sync_mapped_roles(email: str, groups: list[str], role_map: dict):
@@ -511,9 +527,7 @@ def validate_vouch_jwt():
                 login_user(
                     user,
                     config,
-                    groups=parse_groups(
-                        frappe.get_request_header("X-Forwarded-Groups")
-                    ),
+                    groups=get_groups_from_header(config),
                 )
                 return
             except Exception:
@@ -568,7 +582,11 @@ def validate_vouch_jwt():
         if not email:
             return
 
-        login_user(email, config, payload, groups=get_groups_from_payload(payload))
+        groups = get_groups_from_payload(payload, config["role_claim"])
+        if groups is None:
+            # Not in the token: the proxy may still pass it as a header
+            groups = get_groups_from_header(config)
+        login_user(email, config, payload, groups=groups)
 
         # Cache verified payload up to token exp
         if not config["cache_disabled"] and payload.get("exp"):

@@ -406,6 +406,12 @@ def test_parse_groups(value, expected):
     assert parse_groups(value) == expected
 
 
+def test_get_groups_from_other_claim_ignores_case():
+    payload = {"CustomClaims": {"employeetype": "fac"}}
+    assert get_groups_from_payload(payload, "employeeType") == ["fac"]
+    assert get_groups_from_payload(payload, "groups") is None
+
+
 def test_get_groups_from_vouch_custom_claims():
     assert get_groups_from_payload({"CustomClaims": {"groups": ["students"]}}) == [
         "students"
@@ -467,6 +473,25 @@ def _header_login(sync_roles):
     frappe_mock.get_request_header.side_effect = lambda name: headers.get(name)
     frappe_mock.db.exists.return_value = True
     return _user_with_roles()
+
+
+def test_login_maps_from_configured_header():
+    frappe_mock.conf.update(
+        {
+            "vouch_jwt_enabled": 1,
+            "forward_auth_mode": "header",
+            "vouch_role_map": {"fac": ["Instructor"]},
+            "sync_vouch_roles": 1,
+            "vouch_role_header": "X-Vouch-IdP-empType",
+        }
+    )
+    headers = {"X-Forwarded-User": "f@x.org", "X-Vouch-IdP-empType": "fac"}
+    frappe_mock.get_request_header.side_effect = lambda name: headers.get(name)
+    frappe_mock.db.exists.return_value = True
+    user, rows = _user_with_roles()
+
+    validate_vouch_jwt()
+    assert {r.role for r in rows} == {"Instructor"}
 
 
 def test_login_syncs_roles_only_when_flag_on():

@@ -85,24 +85,26 @@ If validating OIDC Bearer tokens via JWKS:
 
 #### Configuration Reference
 
-| Option                         | Default               | Description                                                                                                                                                                   |
-| ------------------------------ | --------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `vouch_jwt_enabled`            | `0`                   | Enable authentication hook (`1` / `true`)                                                                                                                                     |
-| `forward_auth_mode`            | `"auto"`              | Mode: `"auto"`, `"headers"`, or `"jwt"`                                                                                                                                       |
-| `forward_auth_trusted_proxies` | `["127.0.0.1", ...]`  | Allowed proxy IP addresses / CIDR ranges for header-based auth                                                                                                                |
-| `forward_auth_user_header`     | `"X-Forwarded-User"`  | Header containing username / user ID                                                                                                                                          |
-| `forward_auth_email_header`    | `"X-Forwarded-Email"` | Header containing user email                                                                                                                                                  |
-| `forward_auth_jwks_url`        | `null`                | URL of OIDC JWKS endpoint for RS256 token verification                                                                                                                        |
-| `vouch_jwt_secret`             | `null`                | Symmetric secret for Vouch Proxy HS256 validation                                                                                                                             |
-| `vouch_jwt_algorithms`         | `["HS256", "RS256"]`  | Allowed JWT signing algorithms                                                                                                                                                |
-| `vouch_header_name`            | `"X-Vouch-Token"`     | Custom HTTP header to inspect for token                                                                                                                                       |
-| `vouch_email_claim`            | `"username"`          | JWT claim mapped to Frappe User (`"username"`, `"email"`)                                                                                                                     |
-| `vouch_create_user`            | `1`                   | Automatically create User document if not existing                                                                                                                            |
-| `vouch_default_roles`          | `["System User"]`     | Roles assigned to newly auto-created users                                                                                                                                    |
-| `vouch_cache_disabled`         | `0`                   | Set to `1` to disable Redis token verification caching                                                                                                                        |
-| `vouch_enable_logging`         | `1`                   | Log authentication failures to Frappe Error Log                                                                                                                               |
-| `vouch_role_map`               | `{}`                  | Group -> Frappe role(s), e.g. `{"students": ["Student"]}`. Used when `sync_vouch_roles` is on; groups come from the token's `groups` claim or the `X-Forwarded-Groups` header |
-| `sync_vouch_roles`             | `0`                   | `1`: on each login, add the mapped roles of the user's groups and remove mapped roles they no longer give. Roles not in the map are never touched                             |
+| Option                         | Default                | Description                                                                                                                                                    |
+| ------------------------------ | ---------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `vouch_jwt_enabled`            | `0`                    | Enable authentication hook (`1` / `true`)                                                                                                                      |
+| `forward_auth_mode`            | `"auto"`               | Mode: `"auto"`, `"headers"`, or `"jwt"`                                                                                                                        |
+| `forward_auth_trusted_proxies` | `["127.0.0.1", ...]`   | Allowed proxy IP addresses / CIDR ranges for header-based auth                                                                                                 |
+| `forward_auth_user_header`     | `"X-Forwarded-User"`   | Header containing username / user ID                                                                                                                           |
+| `forward_auth_email_header`    | `"X-Forwarded-Email"`  | Header containing user email                                                                                                                                   |
+| `forward_auth_jwks_url`        | `null`                 | URL of OIDC JWKS endpoint for RS256 token verification                                                                                                         |
+| `vouch_jwt_secret`             | `null`                 | Symmetric secret for Vouch Proxy HS256 validation                                                                                                              |
+| `vouch_jwt_algorithms`         | `["HS256", "RS256"]`   | Allowed JWT signing algorithms                                                                                                                                 |
+| `vouch_header_name`            | `"X-Vouch-Token"`      | Custom HTTP header to inspect for token                                                                                                                        |
+| `vouch_email_claim`            | `"username"`           | JWT claim mapped to Frappe User (`"username"`, `"email"`)                                                                                                      |
+| `vouch_create_user`            | `1`                    | Automatically create User document if not existing                                                                                                             |
+| `vouch_default_roles`          | `["System User"]`      | Roles assigned to newly auto-created users                                                                                                                     |
+| `vouch_cache_disabled`         | `0`                    | Set to `1` to disable Redis token verification caching                                                                                                         |
+| `vouch_enable_logging`         | `1`                    | Log authentication failures to Frappe Error Log                                                                                                                |
+| `vouch_role_map`               | `{}`                   | Group -> Frappe role(s), e.g. `{"students": ["Student"]}`. Used when `sync_vouch_roles` is on; keys are the values of `vouch_role_claim` / `vouch_role_header` |
+| `sync_vouch_roles`             | `0`                    | `1`: on each login, add the mapped roles of the user's groups and remove mapped roles they no longer give. Roles not in the map are never touched              |
+| `vouch_role_claim`             | `"groups"`             | Token claim whose values key `vouch_role_map`, e.g. `"employeeType"`. Matched without case, also inside Vouch `CustomClaims`                                   |
+| `vouch_role_header`            | `"X-Forwarded-Groups"` | Header read for those values when the token has no such claim, or in header mode, e.g. `"X-Vouch-IdP-empType"`                                                 |
 
 ---
 
