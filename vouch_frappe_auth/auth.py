@@ -464,10 +464,12 @@ def login_user(
 ):
     """Logs in the user in Frappe session and creates user if missing."""
     user_exists = frappe.db.exists("User", email)
+    is_new_user = False
 
     if not user_exists and config["create_user"]:
         create_vouch_user(email, payload or {}, config)
         user_exists = True
+        is_new_user = True
 
     if (
         user_exists
@@ -489,6 +491,9 @@ def login_user(
                 frappe.log_error(
                     title="Vouch Role Map Failed", message=traceback.format_exc()
                 )
+
+    if user_exists:
+        run_login_hooks(email, payload or {}, config, is_new_user)
 
     if user_exists:
         saved_form_dict = getattr(getattr(frappe, "local", None), "form_dict", None)
@@ -638,3 +643,33 @@ def create_vouch_user(email: str, payload: dict, config: dict):
 
     user.insert(ignore_permissions=True)
     frappe.db.commit()
+
+
+def run_login_hooks(email: str, payload: dict, config: dict, is_new_user: bool):
+    """Calls each app's `vouch_on_login` hook for a user logged in by this app.
+
+    Login runs on every request, so hooks must be cheap when there is nothing
+    to do. They get `user` (the email), `user_info` (the details the verified
+    login token carries about the user, empty for header logins) and
+    `is_new_user` (True only on the request that created the user). A failing
+    hook is rolled back and logged so it never blocks the login.
+    """
+    for method in frappe.get_hooks("vouch_on_login"):
+        try:
+            frappe.get_attr(method)(
+                user=email, user_info=payload, is_new_user=is_new_user
+            )
+            frappe.db.commit()
+        except Exception as e:
+            frappe.db.rollback()
+            # Several first-login requests can update the same record at once;
+            # the loser is harmless and not worth logging.
+            concurrent = type(e).__name__ in (
+                "QueryDeadlockError",
+                "TimestampMismatchError",
+            )
+            if config["enable_logging"] and not concurrent:
+                frappe.log_error(
+                    title=f"Vouch Login Hook Failed: {method}",
+                    message=traceback.format_exc(),
+                )
